@@ -22,7 +22,7 @@ IPAddress subnet    (255, 255, 255, 0);
 IPAddress dns       (8,   8,   8,   8);
 
 // ── OSC config — edit these two lines ──────────────────────────────────────
-IPAddress clientIP  (192, 168, 0,  230);   // <-- client machine IP
+IPAddress clientIP  (10, 0, 210,  243);   // <-- client machine IP
 #define OSC_RX_PORT   8000                // port ESP listens on
 #define OSC_TX_PORT   9000                // port on client to send to
 
