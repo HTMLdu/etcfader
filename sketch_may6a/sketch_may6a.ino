@@ -1,10 +1,11 @@
 #include <ETH.h>
 #include <AsyncUDP.h>
-#include <ArduinoOSC.h>
+#include <OSCMessage.h>
 #include <Adafruit_MCP3008.h>
-#include <Adafruit_MCP3008.h>
-int lastRead[] = {0,0,0,0,0,0,0,0};
-int adcRead[] = {0,0};
+static int lastRead[] = {0,0,0,0,0,0,0,0};
+static int _adcRead[] = {0,0};
+Adafruit_MCP3008 adc;
+static bool ran = false;
 // ── WT32-ETH01 LAN8720 pin config ──────────────────────────────────────────
 #define ETH_PHY_ADDR   1
 #define ETH_PHY_TYPE   ETH_PHY_LAN8720
@@ -21,7 +22,7 @@ IPAddress subnet    (255, 255, 255, 0);
 IPAddress dns       (8,   8,   8,   8);
 
 // ── OSC config — edit these two lines ──────────────────────────────────────
-IPAddress clientIP  (192, 168, 1,  50);   // <-- client machine IP
+IPAddress clientIP  (192, 168, 0,  230);   // <-- client machine IP
 #define OSC_RX_PORT   8000                // port ESP listens on
 #define OSC_TX_PORT   9000                // port on client to send to
 
@@ -37,18 +38,23 @@ uint32_t lastHeartbeat = 0;
 //  OSC SEND
 // ══════════════════════════════════════════════════════════════════════════
 
-static size_t serialise(OSCMessage& msg, uint8_t* buf, size_t len) {
-  if (msg.hasError()) return 0;
-  msg.send(buf, len);
-  return msg.bytes();
-}
+class BufPrint : public Print {
+public:
+  uint8_t* buf; size_t pos, cap;
+  BufPrint(uint8_t* b, size_t c) : buf(b), pos(0), cap(c) {}
+  size_t write(uint8_t b) override { if (pos < cap) buf[pos++] = b; return 1; }
+  size_t write(const uint8_t* b, size_t n) override {
+    for (size_t i = 0; i < n && pos < cap; i++) buf[pos++] = b[i];
+    return n;
+  }
+};
 
-// Send to an explicit destination
 void sendOSC(IPAddress ip, uint16_t port, OSCMessage& msg) {
-  if (!ethConnected) return;
+  if (!ethConnected || msg.hasError()) return;
   uint8_t buf[256];
-  size_t n = serialise(msg, buf, sizeof(buf));
-  if (n) udp.writeTo(buf, n, ip, port);
+  BufPrint bp(buf, sizeof(buf));
+  msg.send(bp);
+  if (bp.pos) udp.writeTo(buf, bp.pos, ip, port);
 }
 
 // Send to the hardcoded client
@@ -62,13 +68,7 @@ void replyOSC(AsyncUDPPacket& pkt, OSCMessage& msg) {
 }
 
 // Bundle send to hardcoded client
-void sendBundle(OSCBundle& bundle) {
-  if (!ethConnected) return;
-  uint8_t buf[512];
-  bundle.send(buf, sizeof(buf));
-  size_t n = bundle.bytes();
-  if (n) udp.writeTo(buf, n, clientIP, OSC_TX_PORT);
-}
+
 
 // Typed convenience helpers
 void sendFloat (const char* addr, float       v) { OSCMessage m(addr); m.add(v); sendOSC(m); }
@@ -93,47 +93,12 @@ void handleOSC(AsyncUDPPacket& pkt) {
     pkt.remotePort(),
     msg.getAddress());
 
-  msg.dispatch("/1/fader1", [&pkt](OSCMessage& m) {
-    float val = m.getFloat(0);
-    Serial.printf("  fader1 = %.3f\n", val);
-    OSCMessage ack("/1/fader1"); ack.add(val);
-    replyOSC(pkt, ack);
-  });
-
-  msg.dispatch("/1/toggle1", [&pkt](OSCMessage& m) {
-    int state = m.getInt(0);
-    Serial.printf("  toggle1 = %d\n", state);
-    digitalWrite(LED_BUILTIN, state);
-    OSCMessage ack("/1/toggle1"); ack.add(state);
-    replyOSC(pkt, ack);
-  });
-
-  msg.dispatch("/ping", [&pkt](OSCMessage& m) {
-    OSCMessage pong("/pong");
-    pong.add((int32_t)millis());
-    replyOSC(pkt, pong);
-    Serial.println("  /ping → /pong");
-  });
-
-  msg.dispatch("/text", [](OSCMessage& m) {
-    char buf[64];
-    m.getString(0, buf, sizeof(buf));
-    Serial.printf("  text = %s\n", buf);
-  });
 }
 
 // ══════════════════════════════════════════════════════════════════════════
 //  HEARTBEAT
 // ══════════════════════════════════════════════════════════════════════════
 
-void sendHeartbeat() {
-  OSCBundle bundle;
-  bundle.add("/status/uptime").add((int32_t)(millis() / 1000));
-  bundle.add("/status/ip").add(ETH.localIP().toString().c_str());
-  sendBundle(bundle);
-  Serial.printf("[OSC] → heartbeat to %s:%u\n",
-    clientIP.toString().c_str(), OSC_TX_PORT);
-}
 
 // ══════════════════════════════════════════════════════════════════════════
 //  ETH / UDP INIT
@@ -143,12 +108,13 @@ void startUDP() {
   if (udp.listen(OSC_RX_PORT)) {
     Serial.printf("[UDP] Listening on port %u\n", OSC_RX_PORT);
     udp.onPacket(handleOSC);
-  } else {
+  } 
+  else {
     Serial.println("[UDP] Failed to bind port!");
   }
 }
 
-void onEthEvent(WiFiEvent_t event) {
+void onEthEvent(arduino_event_id_t event) {
   switch (event) {
     case ARDUINO_EVENT_ETH_START:
       Serial.println("[ETH] Started");
@@ -176,41 +142,51 @@ void onEthEvent(WiFiEvent_t event) {
 }
 
 // ══════════════════════════════════════════════════════════════════════════
-void pollFaders(){
-  for (int chan=0; chan<8; chan++) {
-    data = adc.readADC(chan);
-    if data != lastRead[chan]{
-      sendOSC("/eos/fader/1/" + String(chan + 1) + "/" + String(map(data,0,1023,0,100)));
-      lastRead[chan] = data;
+void pollFaders() {
+  for (int chan = 0; chan < 8; chan++) {
+    int data = adc.readADC(chan);
+    if (map(data, 0, 1023, 0, 100) != lastRead[chan]) {
+      char addr[32];
+      snprintf(addr, sizeof(addr), "/eos/fader/1/%d", chan + 1);
+      sendFloat(addr, map(data, 0, 1023, 0, 100) / 100.0f);
+      Serial.println(addr);
+      lastRead[chan] = map(data, 0, 1023, 0, 100);
+      Serial.println("fader changed");  
     }
   }
-
 }
-void pollBuiltPins(){
-  for (int chan=32; chan<=33; chan++){
-    data = analogRead(chan);
-    if data != adcRead[chan - 32]{
-      sendOSC("/eos/fader/1/" + String(chan - 23) + "/" + String(map(data,0,4095,0,100)));
-      adcRead[chan - 32] = data;
+
+void pollBuiltPins() {
+  for (int chan = 32; chan <= 33; chan++) {
+    int data = analogRead(chan);
+    if (map(data, 0, 4095, 0, 100) != _adcRead[chan - 32]) {
+      char addr[32];
+      snprintf(addr, sizeof(addr), "/eos/fader/1/%d", chan - 23);
+      sendFloat(addr, map(data, 0, 1023, 0, 100) / 100.0f);
+      //Serial.println(addr);
+      Serial.println(data);
+      _adcRead[chan - 32] = map(data, 0, 4095, 0, 100);
     }
   }
 }
 void setup() {
   Serial.begin(115200);
   delay(500);
-  pinMode(LED_BUILTIN, OUTPUT);
-
-  WiFi.onEvent(onEthEvent);
-  if (!USE_DHCP) ETH.config(staticIP, gateway, subnet, dns);
-
-  ETH.begin(ETH_PHY_ADDR, ETH_PHY_POWER, ETH_PHY_MDC,
-            ETH_PHY_MDIO, ETH_PHY_TYPE, ETH_CLK_MODE);
+  analogReadResolution(10);
+  Network.onEvent(onEthEvent);
+  adc.begin(14, 17, 15, 5);
+    // (sck, mosi, miso, cs);
+  ETH.begin(ETH_PHY_TYPE, ETH_PHY_ADDR, 23, 18, 16, ETH_CLOCK_GPIO0_IN);
 
   Serial.println("[SYS] Waiting for Ethernet...");
-  sendOSC("/eos/fader/1/config/1/10");
+  
 }
 
 void loop() {
+  if (ran == false & millis()>5000){
+    sendInt("/eos/fader/1/config/10", 1);
+    ran = true;
+  }
   pollFaders();
   pollBuiltPins();
 }
